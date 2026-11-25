@@ -1,5 +1,10 @@
 #[cfg(not(feature = "cli"))]
 pub mod api;
-pub mod python_tools_pyo3;
+pub mod gemini_utils;
 pub mod mcp_stuff;
+pub mod network;
+pub mod python_parser;
+pub mod python_tools_pyo3;
+pub mod secure;
 pub mod structs;
+pub mod utils;

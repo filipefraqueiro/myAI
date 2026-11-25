@@ -40,7 +40,7 @@
         "schedules": [
             {
                 "prompt": "count up to 11",
-                "interval": ""
+                "interval": "1 * * * * *"
             }
         ]
     },

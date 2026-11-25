@@ -1,0 +1,6 @@
+{
+    "node_name": {
+        "host": "hostanme_or_ip",
+        "port": 9999
+    }
+}

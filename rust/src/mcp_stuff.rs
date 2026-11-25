@@ -1,387 +1,363 @@
 
-// use anyhow::{anyhow, Result, Context};
-// use serde_json::{json, Value};
-// use std::collections::HashMap;
-// use std::sync::{
-//     atomic::{AtomicU64, Ordering},
-//     Arc,
-// };
-// use tokio::sync::RwLock;
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{
+    atomic::AtomicU64,
+    Arc,
+    Mutex,
+};
+use tokio::sync::RwLock;
 
-// // mine
-// use md_requests::md_requests::make_request;
-// use md_requests::md_requests::EndpointDetails;
-// use md_requests::md_requests::load_enpoints;
+// mine
+use md_requests::md_requests::make_request;
+use md_requests::md_requests::EndpointDetails;
+use md_requests::md_requests::load_enpoints;
 
-// const PROTOCOL_VERSION: &str = "2025-11-25";
+const PROTOCOL_VERSION: &str = "2025-11-25";
 
-// #[derive(Clone)]
-// pub struct McpClient {
-//     url: String,
-//     protocol_version: Arc<RwLock<String>>,
-//     session_id: Arc<RwLock<Option<String>>>,
-//     request_id: Arc<AtomicU64>,
-// }
+#[derive(Debug)]
+pub struct McpClient {
+    url: String,
+    protocol_version: Arc<RwLock<String>>,
+    session_id: Mutex<Option<String>>,
+    request_id: Arc<AtomicU64>,
+}
 
-// impl McpClient {
-//     /// Create an MCP client using only the server URL.
-//     pub fn new(url: impl Into<String>) -> Self {
-//         Self {
-//             url: url.into(),
-//             session_id: Arc::new(RwLock::new(None)),
-//             protocol_version: Arc::new(
-//                 RwLock::new(PROTOCOL_VERSION.to_string())
-//             ),
-//             request_id: Arc::new(AtomicU64::new(1)),
-//         }
-//     }
+impl McpClient {
+    /// Create an MCP client using only the server URL.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            session_id: Mutex::new(None),
+            protocol_version: Arc::new(RwLock::new(PROTOCOL_VERSION.to_string())),
+            request_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
 
-//     fn next_id(&self) -> u64 {
-//         self.request_id.fetch_add(1, Ordering::Relaxed)
-//     }
+    // Initialize the MCP connection.
+    pub async fn initialize(&self) -> Result<Value, Box<dyn std::error::Error>> {
+        println!("MCP initialize");
 
-//     /// Execute an MCP request through the existing make_request function.
-//     async fn execute(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         body: Value,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Value> {
+        let endpoints = load_enpoints("mcp.json")?;
 
-//         let mut kargs = HashMap::new();
+        let mut initialize_endpoint: EndpointDetails = endpoints.get("MCP_INITIALIZE").ok_or("")?.clone();
+        // println!("{:#?}", initialize_endpoint);
 
-//         kargs.insert(
-//             "MCP_SERVER_URL".to_string(),
-//             self.url.clone()
-//         );
+        let mut kargs = HashMap::new();
+        kargs.insert("MCP_SERVER_URL".to_string(), self.url.clone());
 
-//         kargs.insert(
-//             "MCP_REQUEST_BODY".to_string(),
-//             serde_json::to_string(&body)?
-//         );
+        let body = initialize_endpoint.body.get_or_insert_with(HashMap::new);
 
-//         kargs.insert(
-//             "MCP_PROTOCOL_VERSION".to_string(),
-//             self.protocol_version.read().await.clone()
-//         );
+        // body.insert("method".into(), "initialize".into());
 
-//         // Include existing session ID
-//         if let Some(session_id) = self.session_id.read().await.as_ref() {
-//             kargs.insert(
-//                 "MCP_SESSION_ID".to_string(),
-//                 session_id.clone()
-//             );
-//         }
+        body.insert(
+            "params".to_string(),
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "myAI",
+                    "version": "1.0.0"
+                }
+            })
+        );
 
-//         let response = make_request(
-//             endpoint_details,
-//             timeout,
-//             &kargs,
-//             debug,
-//         ).await?;
+        let response = make_request(initialize_endpoint.clone(), Some(5), &kargs, Some(false), Some(true)).await?;
+        println!("{:#?}", response);
 
-//         // Capture session ID returned by server
-//         if let Some(session_id) = response.headers
-//             .get("mcp-session-id")
-//         {
-//             *self.session_id.write().await =
-//                 Some(session_id.clone());
-//         }
+        // Read mcp session id fro headers
+        if let Some(s) = response["headers"]["mcp-session-id"].as_str() {
+            *self.session_id.lock().unwrap() = Some(s.to_string());
+        }
 
-//         Ok(response.body)
-//     }
+        let sse_response = sse_to_json(response["data"].clone());
+        println!("{:#?}", sse_response);
 
-//     /// Execute a JSON-RPC request.
-//     pub async fn request(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         method: &str,
-//         params: Value,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Value> {
 
-//         let id = self.next_id();
+        // Read negotiated protocol version
+        let negotiated = sse_response["result"]["protocolVersion"]
+            .as_str()
+            .ok_or("Server did not return a protocol version")?;
 
-//         let body = json!({
-//             "jsonrpc": "2.0",
-//             "id": id,
-//             "method": method,
-//             "params": params
-//         });
+        *self.protocol_version.write().await = negotiated.to_string();
 
-//         let response = self.execute(
-//             endpoint_details,
-//             body,
-//             None,
-//             timeout,
-//             debug,
-//         ).await?;
+        // Notify server that initialization is complete
+        println!("MCP initialization complete");
 
-//         // Check JSON-RPC errors
-//         if let Some(error) = response.get("error") {
-//             return Err(anyhow!(
-//                 "MCP JSON-RPC error: {}",
-//                 error
-//             ));
-//         }
+        let headers = initialize_endpoint.headers.get_or_insert_with(HashMap::new);
 
-//         // Validate response ID
-//         if response.get("id").and_then(Value::as_u64) != Some(id) {
-//             return Err(anyhow!(
-//                 "MCP response ID does not match request ID"
-//             ));
-//         }
+        if let Some(sid) = self.session_id.lock().unwrap().clone() {
+            headers.insert("Mcp-Session-Id".to_string(), sid);
+        }
 
-//         // Return JSON-RPC result
-//         response.get("result")
-//             .cloned()
-//             .ok_or_else(|| anyhow!("Missing MCP result"))
-//     }
+        let body = initialize_endpoint.body.get_or_insert_with(HashMap::new);
 
-//     /// Execute an MCP notification (no JSON-RPC ID).
-//     pub async fn notification(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         method: &str,
-//         params: Value,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<()> {
+        body.insert("method".into(), "notifications/initialized".into());
+        body.remove("id");
+        body.remove("params");
 
-//         let body = json!({
-//             "jsonrpc": "2.0",
-//             "method": method,
-//             "params": params
-//         });
+        let response = make_request(initialize_endpoint, Some(5), &kargs, Some(false), Some(true)).await?;
+        println!("{:#?}", response);
 
-//         let response = self.execute(
-//             endpoint_details,
-//             body,
-//             None,
-//             timeout,
-//             debug,
-//         ).await?;
+        let sse_response = sse_to_json(response["data"].clone());
+        println!("{:#?}", sse_response);
+        
+        // Ok(result)
+        Ok(().into())
+    }
 
-//         // Notifications should not return a JSON-RPC result.
-//         if !response.is_null() {
-//             return Err(anyhow!(
-//                 "Expected empty notification response"
-//             ));
-//         }
+    // Retrieve all available MCP tools (including pagination).
+    pub async fn list_tools(&self) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        println!("MCP list tools");
 
-//         Ok(())
-//     }
+        let endpoints = load_enpoints("mcp.json")?;
 
-//     /// Initialize the MCP connection.
-//     pub async fn initialize(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         notification_endpoint: EndpointDetails,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Value> {
+        let mut endpoint: EndpointDetails = endpoints.get("MCP_LIST_TOOLS").ok_or("")?.clone();
+        // println!("{:#?}", endpoint);
 
-//         let result = self.request(
-//             endpoint_details,
-//             "initialize",
-//             json!({
-//                 "protocolVersion": PROTOCOL_VERSION,
-//                 "capabilities": {},
-//                 "clientInfo": {
-//                     "name": "the360",
-//                     "version": "1.0.0"
-//                 }
-//             }),
-//             timeout,
-//             debug,
-//         ).await?;
+        let mut kargs = HashMap::new();
+        kargs.insert("MCP_SERVER_URL".to_string(), self.url.clone());
 
-//         // Read negotiated protocol version
-//         let negotiated = result["protocolVersion"]
-//             .as_str()
-//             .ok_or_else(|| anyhow!(
-//                 "Server did not return a protocol version"
-//             ))?;
+        let headers = endpoint.headers.get_or_insert_with(HashMap::new);
 
-//         *self.protocol_version.write().await =
-//             negotiated.to_string();
+        if let Some(sid) = self.session_id.lock().unwrap().clone() {
+            headers.insert("Mcp-Session-Id".to_string(), sid);
+        }
 
-//         // Notify server that initialization is complete
-//         self.notification(
-//             notification_endpoint,
-//             "notifications/initialized",
-//             json!({}),
-//             timeout,
-//             debug,
-//         ).await?;
+        let response = make_request(endpoint, Some(5), &kargs, Some(false), Some(true)).await?;
+        // println!("{:#?}", response);
 
-//         Ok(result)
-//     }
+        let sse_response = sse_to_json(response["data"].clone());
+        println!("{:#?}", sse_response);
 
-//     /// Retrieve all available MCP tools (including pagination).
-//     pub async fn list_tools(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Vec<Value>> {
+        Ok(sse_response["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
 
-//         let mut tools = Vec::new();
-//         let mut cursor: Option<String> = None;
+    // Execute an MCP tool.
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, Box<dyn std::error::Error>> {
+        println!("MCP call tool");
 
-//         loop {
-//             let mut params = json!({});
+        let endpoints = load_enpoints("mcp.json")?;
 
-//             if let Some(value) = &cursor {
-//                 params["cursor"] = json!(value);
-//             }
+        let mut endpoint: EndpointDetails = endpoints.get("MCP_CALL_TOOL").ok_or("")?.clone();
+        // println!("{:#?}", endpoint);
 
-//             let result = self.request(
-//                 endpoint_details.clone(),
-//                 "tools/list",
-//                 params,
-//                 timeout,
-//                 debug,
-//             ).await?;
+        let mut kargs = HashMap::new();
+        kargs.insert("MCP_SERVER_URL".to_string(), self.url.clone());
 
-//             if let Some(items) = result["tools"].as_array() {
-//                 tools.extend(items.iter().cloned());
-//             }
+        let headers = endpoint.headers.get_or_insert_with(HashMap::new);
 
-//             cursor = result["nextCursor"]
-//                 .as_str()
-//                 .map(str::to_string);
+        if let Some(sid) = self.session_id.lock().unwrap().clone() {
+            headers.insert("Mcp-Session-Id".to_string(), sid);
+        }
 
-//             if cursor.is_none() {
-//                 break;
-//             }
-//         }
+        let body = endpoint.body.get_or_insert_with(HashMap::new);
 
-//         Ok(tools)
-//     }
+        // body.insert("method".to_string(), "tools/call".into());
 
-//     /// Execute an MCP tool.
-//     pub async fn call_tool(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         name: &str,
-//         arguments: Value,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Value> {
+        body.insert(
+            "params".to_string(),
+            json!({
+                "name": name,
+                "arguments": arguments,
+            }),
+        );
 
-//         self.request(
-//             endpoint_details,
-//             "tools/call",
-//             json!({
-//                 "name": name,
-//                 "arguments": arguments
-//             }),
-//             timeout,
-//             debug,
-//         ).await
-//     }
+        let response = make_request(endpoint, Some(5), &kargs, Some(false), Some(true)).await?;
+        // println!("{:#?}", response);
 
-//     /// Retrieve available MCP resources.
-//     pub async fn list_resources(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Vec<Value>> {
+        let sse_response = sse_to_json(response["data"].clone());
+        println!("{:#?}", sse_response);
 
-//         let result = self.request(
-//             endpoint_details,
-//             "resources/list",
-//             json!({}),
-//             timeout,
-//             debug,
-//         ).await?;
+        Ok(sse_response["result"].clone())
+    }
 
-//         Ok(result["resources"]
-//             .as_array()
-//             .cloned()
-//             .unwrap_or_default())
-//     }
+    /// Retrieve available MCP resources.
+    pub async fn list_resources(&self) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        println!("MCP list resources");
 
-//     /// Read an MCP resource.
-//     pub async fn read_resource(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         uri: &str,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Value> {
+        let endpoints = load_enpoints("mcp.json")?;
 
-//         self.request(
-//             endpoint_details,
-//             "resources/read",
-//             json!({ "uri": uri }),
-//             timeout,
-//             debug,
-//         ).await
-//     }
+        let mut endpoint: EndpointDetails = endpoints.get("MCP_LIST_RESOURCES").ok_or("")?.clone();
+        // println!("{:#?}", endpoint);
 
-//     /// Retrieve available MCP prompts.
-//     pub async fn list_prompts(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Vec<Value>> {
+        let mut kargs = HashMap::new();
 
-//         let result = self.request(
-//             endpoint_details,
-//             "prompts/list",
-//             json!({}),
-//             timeout,
-//             debug,
-//         ).await?;
+        kargs.insert("MCP_SERVER_URL".to_string(), self.url.clone());
 
-//         Ok(result["prompts"]
-//             .as_array()
-//             .cloned()
-//             .unwrap_or_default())
-//     }
+        let headers = endpoint.headers.get_or_insert_with(HashMap::new);
 
-//     /// Retrieve a specific MCP prompt.
-//     pub async fn get_prompt(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         name: &str,
-//         arguments: Value,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Value> {
+        if let Some(sid) = self.session_id.lock().unwrap().clone() {
+            headers.insert("Mcp-Session-Id".to_string(), sid);
+        }
 
-//         self.request(
-//             endpoint_details,
-//             "prompts/get",
-//             json!({
-//                 "name": name,
-//                 "arguments": arguments
-//             }),
-//             timeout,
-//             debug,
-//         ).await
-//     }
+        let response = make_request(endpoint, Some(5), &kargs, Some(false), Some(true)).await?;
+        // println!("{:#?}", response);
 
-//     /// MCP ping.
-//     pub async fn ping(
-//         &self,
-//         endpoint_details: EndpointDetails,
-//         timeout: Option<u64>,
-//         debug: Option<bool>,
-//     ) -> Result<Value> {
+        let sse_response = sse_to_json(response["data"].clone());
+        println!("{:#?}", sse_response);
 
-//         self.request(
-//             endpoint_details,
-//             "ping",
-//             json!({}),
-//             timeout,
-//             debug,
-//         ).await
-//     }
-// }
+        Ok(sse_response["result"]["resources"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    // Read an MCP resource.
+    pub async fn read_resource(&self, uri: &str) -> Result<Value, Box<dyn std::error::Error>> {
+        println!("MCP read resource");
+
+        let endpoints = load_enpoints("mcp.json")?;
+
+        let mut endpoint: EndpointDetails = endpoints.get("MCP_READ_RESOURCE").ok_or("")?.clone();
+        // println!("{:#?}", endpoint);
+
+        let mut kargs = HashMap::new();
+        kargs.insert("MCP_SERVER_URL".to_string(), self.url.clone());
+
+        let body = endpoint.body.get_or_insert_with(HashMap::new);
+
+        let headers = endpoint.headers.get_or_insert_with(HashMap::new);
+
+        if let Some(sid) = self.session_id.lock().unwrap().clone() {
+            headers.insert("Mcp-Session-Id".to_string(), sid);
+        }
+
+        body.insert("method".to_string(), "resources/read".into());
+
+        body.insert(
+            "params".to_string(),
+            json!({ "uri": uri }),
+        );
+
+        let response = make_request(endpoint, Some(5), &kargs, Some(true), Some(true)).await?;
+        // println!("{:#?}", response);
+
+        let sse_response = sse_to_json(response["data"].clone());
+        println!("{:#?}", sse_response);
+
+        Ok(sse_response["result"].clone())
+    }
+
+    // Retrieve available MCP prompts.
+    pub async fn list_prompts(&self) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        println!("MCP list prompts");
+
+        let endpoints = load_enpoints("mcp.json")?;
+
+        let mut endpoint: EndpointDetails = endpoints.get("MCP_INITIALIZE").ok_or("")?.clone();
+        // println!("{:#?}", endpoint);
+
+        let mut kargs = HashMap::new();
+        kargs.insert("MCP_SERVER_URL".to_string(), self.url.clone());
+
+        let headers = endpoint.headers.get_or_insert_with(HashMap::new);
+
+        if let Some(sid) = self.session_id.lock().unwrap().clone() {
+            headers.insert("Mcp-Session-Id".to_string(), sid);
+        }
+
+        let body = endpoint.body.get_or_insert_with(HashMap::new);
+
+        body.insert("method".into(), "prompts/list".into());
+
+        let response = make_request(endpoint.clone(), Some(5), &kargs, Some(false), Some(true)).await?;
+        // println!("{:#?}", response);
+
+        let sse_response = sse_to_json(response["data"].clone());
+        println!("{:#?}", sse_response);
+
+        Ok(sse_response["result"]["prompts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    // Retrieve a specific MCP prompt.
+    pub async fn get_prompt(&self, name: &str, arguments: Value) -> Result<Value, Box<dyn std::error::Error>> {
+        println!("MCP get prompt");
+
+        let endpoints = load_enpoints("mcp.json")?;
+
+        let mut endpoint: EndpointDetails = endpoints.get("MCP_INITIALIZE").ok_or("")?.clone();
+        // println!("{:#?}", endpoint);
+
+        let mut kargs = HashMap::new();
+        kargs.insert("MCP_SERVER_URL".to_string(), self.url.clone());
+
+        let headers = endpoint.headers.get_or_insert_with(HashMap::new);
+
+        if let Some(sid) = self.session_id.lock().unwrap().clone() {
+            headers.insert("Mcp-Session-Id".to_string(), sid);
+        }
+
+        let body = endpoint.body.get_or_insert_with(HashMap::new);
+
+        body.insert("method".into(), "prompts/get".into());
+
+        body.insert(
+            "params".to_string(),
+            json!({
+                "name": name,
+                "arguments": arguments,
+            })
+        );
+
+        let response = make_request(endpoint.clone(), Some(5), &kargs, Some(false), Some(true)).await?;
+        // println!("{:#?}", response);
+
+        let sse_response = sse_to_json(response["data"].clone());
+        println!("{:#?}", sse_response);
+
+        Ok(().into())
+    }
+
+    // // MCP ping.
+    pub async fn ping(&self) -> Result<(), Box<dyn std::error::Error>> {
+        println!("MCP ping");
+
+        let endpoints = load_enpoints("mcp.json")?;
+
+        let mut endpoint: EndpointDetails = endpoints.get("MCP_INITIALIZE").ok_or("")?.clone();
+        // println!("{:#?}", endpoint);
+
+        let mut kargs = HashMap::new();
+
+        kargs.insert("MCP_SERVER_URL".to_string(), self.url.clone());
+
+        let headers = endpoint.headers.get_or_insert_with(HashMap::new);
+
+        if let Some(sid) = self.session_id.lock().unwrap().clone() {
+            headers.insert("Mcp-Session-Id".to_string(), sid);
+        }
+
+        let body = endpoint.body.get_or_insert_with(HashMap::new);
+
+        body.insert("method".into(), "ping".into());
+
+        let response = make_request(endpoint, Some(5), &kargs, Some(false), Some(true)).await?;
+        // println!("{:#?}", response);
+
+        let sse_response = sse_to_json(response["data"].clone());
+        println!("{:#?}", sse_response);
+
+        Ok(())
+    }
+}
+
+fn sse_to_json(data: Value) -> Value {
+    if let Some(text) = data["text"].as_str() {
+        for line in text.lines() {
+            if let Some(d) = line.trim().strip_prefix("data:") {
+                if let Ok(v) = serde_json::from_str(d.trim()) {
+                    return v;
+                }
+            }
+        }
+    }
+    data
+}

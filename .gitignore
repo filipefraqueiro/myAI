@@ -1,5 +1,10 @@
 data/
-
+nodes/
+models/
+tools/
+testing/
+*.key
+*.pem
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

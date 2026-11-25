@@ -5,10 +5,17 @@ use std::{
         create_dir,
     },
     pin::Pin,
-    path::{PathBuf, Path},
-    sync::Arc,
+    path::{
+        PathBuf,
+        Path
+    },
+    sync::{
+        Arc,
+        OnceLock,
+    }
 };
 use tokio::fs::OpenOptions;
+use tokio::sync::mpsc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use serde_json::{
     Value,
@@ -17,12 +24,15 @@ use serde_json::{
     Number,
 };
 use chrono::Local;
+#[cfg(feature = "cli")]
+use colored::Colorize;
 
 // mine
-use md_requests::md_requests::make_request;
-use md_requests::md_requests::EndpointDetails;
+use md_requests::md_requests::{
+    make_request,
+    EndpointDetails,
+};
 use crate::gemini_utils::{
-    messages_to_gemini,
     apply_gemini_overrides,
     extract_message_gemini,
 };
@@ -49,6 +59,27 @@ use crate::api::native_android_tools::{
     NATIVE_TOOLS,
     native_tool_schema,
 };
+
+pub static APP_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn app_dir() -> &'static Path {
+    APP_DIR.get().expect("init_nodes must run first")
+}
+
+fn node_dir(_base: &Path, node_name: &str) -> std::io::Result<PathBuf> {
+    // reject anything that could escape the base dir
+    if node_name.is_empty()
+        || node_name.contains(['/', '\\'])
+        || node_name == "."
+        || node_name == ".."
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid node name: {node_name}"),
+        ));
+    }
+    Ok(app_dir().join("nodes").join(node_name))
+}
 
 pub fn extract_message(json: &Value) -> Option<Message> {
     let message = json
@@ -121,12 +152,10 @@ pub async fn load_messages(node_name: &str) -> std::io::Result<Vec<Message>> {
     Ok(messages)
 }
 
-pub fn load_model_providers(file_path: String) -> Result<HashMap<String, ModelProvider>, String> {
-    let file_path = PathBuf::from(file_path);
+pub fn load_model_providers() -> Result<HashMap<String, ModelProvider>, String> {
+    let file_path: &Path = &app_dir().join("model_providers.json");
     let reader = File::open(file_path).map_err(|e| e.to_string())?;
     let model_providers: HashMap<String, ModelProvider> = serde_json::from_reader(reader).map_err(|e| e.to_string())?;
-    // println!("{:#?}", model_providers);
-
     Ok(model_providers)
 }
 
@@ -152,15 +181,13 @@ pub fn get_model_provider_details(model_providers:HashMap<String, ModelProvider>
     Ok((run_model, list_models))
 }
 
-pub fn load_nodes(file_path: String) -> Result<HashMap<String, Node>, String> {
-    let file_path = PathBuf::from(file_path);
+pub fn load_nodes() -> Result<HashMap<String, Node>, String> {
+    let file_path: &Path = &app_dir().join("nodes.json");
     let reader = File::open(file_path).map_err(|e| e.to_string())?;
     let nodes: HashMap<String, Node> = serde_json::from_reader(reader).map_err(|e| e.to_string())?;
-    // println!("{:#?}", nodes);
     
     // create nodes folders if they do not exist
     for (node_key, _node) in &nodes {
-        // println!("{:#?}", node_key);
         let folder_path: String = format!("{}/{node_key}", *DATA_FOLDER);
         let _ = create_dir(folder_path);
     }
@@ -168,28 +195,24 @@ pub fn load_nodes(file_path: String) -> Result<HashMap<String, Node>, String> {
     Ok(nodes)
 }
 
-pub fn get_node_details(nodes: HashMap<String, Node>, desired_node: &str) -> Result<Node, String> {
+pub fn get_node_details(desired_node: &str) -> Result<Node, String> {
+    // load the nodes
+    let mut nodes = load_nodes().map_err(|e| e.to_string())?;
+
+    // get the requested node by name
     let mut node: Node = nodes
         .get(desired_node)
         .cloned()
         .ok_or_else(|| {
             format!("[!] Node '{}' not found", desired_node)
-        })?;
-        // println!("{:#?}", node);
-    
+        })?;    
     
     if let Some(ref node_tools) = node.tools {
-        // println!("{:#?}", node_tools);
-
         for (tool_name, tool) in node_tools {
-            // println!("{:#?}", tool);
-
             let source = std::fs::read_to_string(&tool.path).map_err(|e| e.to_string())?;
 
             match extract_function_schema(&source, &tool_name) {
                 Ok(schema) => {
-                    // println!("{}", serde_json::to_string_pretty(&schema).unwrap());
-
                     match serde_json::to_string(&schema) {
                         Ok(_json_str) => {
                             let wrapped = wrap_for_provider(&tool_name, &schema, "openai");
@@ -215,16 +238,16 @@ pub fn strip_thinking(content: &str) -> String {
 }
 
 pub async fn save_debug(new_message: &str, node_name: &str) -> std::io::Result<()> {
-    let folder_path = format!("{}/{node_name}", *DATA_FOLDER);
-    tokio::fs::create_dir_all(&folder_path).await?;
+    let dir = node_dir(app_dir(), node_name)?;
+    tokio::fs::create_dir_all(&dir).await?;
 
     let date = Local::now().format("%Y-%m-%d");
-    let file_path = format!("{folder_path}/debug-{date}.json");
+    let file_path = format!("debug-{date}.json");
 
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&file_path)
+        .open(dir.join(file_path))
         .await?;
 
     file.write_all(new_message.as_bytes()).await?;
@@ -234,18 +257,20 @@ pub async fn save_debug(new_message: &str, node_name: &str) -> std::io::Result<(
 }
 
 pub async fn save_message(new_message: &Message, node_name: &str) -> std::io::Result<()> {
-    let file_path: String = format!("{}/{node_name}/messages.json", *DATA_FOLDER);
+    let dir = node_dir(app_dir(), node_name)?;
+    tokio::fs::create_dir_all(&dir).await?;
 
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&file_path)
+        .open(dir.join("messages.json"))
         .await?;
 
     let mut json_line = serde_json::to_string(new_message)?;
     json_line.push('\n');
 
     file.write_all(json_line.as_bytes()).await?;
+    file.flush().await?; 
 
     Ok(())
 }
@@ -269,7 +294,7 @@ pub async fn save_message(new_message: &Message, node_name: &str) -> std::io::Re
 //     Ok(())
 // }
 
-pub fn llm_call<'a>(run_model: EndpointDetails, mut envs: Arc<HashMap<String, String>>, debug: bool, node_name: &'a str, node_details: &'a Node, messages: &'a mut Vec<Message>) -> Pin<Box<dyn Future<Output = Result<(), Box<dyn std::error::Error>>> + Send + 'a>> {
+pub fn llm_call<'a>(run_model: EndpointDetails, mut envs: Arc<HashMap<String, String>>, debug: bool, node_name: &'a str, node_details: &'a Node, messages: &'a mut Vec<Message>, out_tx: &'a mpsc::Sender<String>, local: bool) -> Pin<Box<dyn Future<Output = Result<String, Box<dyn std::error::Error + Send + Sync>>> + Send + 'a>> {
     // Make the HTTP request asynchronously
     Box::pin(async move {
         let mut run_model = run_model;
@@ -315,94 +340,108 @@ pub fn llm_call<'a>(run_model: EndpointDetails, mut envs: Arc<HashMap<String, St
             let body = normalize_body(body);
 
             if debug {
-                println!("body:\n{}", serde_json::to_string_pretty(&body)?);
+                out(node_name, "debug", serde_json::to_string_pretty(&body)?);
             }
         }
 
-        match make_request(run_model.clone(), Some(5), &envs, Some(debug)).await {
+        match make_request(run_model.clone(), Some(5), &envs, Some(debug), Some(false)).await {
             Ok(json) => {
                 let json_str = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
                 let _ = save_debug(&json_str, node_name).await;
 
                 if debug {
-                    let json_str = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
-                    println!("[+] {} DEBUG Response:\n{}", Local::now().format("%Y-%m-%d %H:%M:%S"), json_str);
+                    let json_str = serde_json::to_string_pretty(&json).map_err(|e| format!("{} {}", Local::now().format("%Y-%m-%d %H:%M:%S"), e.to_string()))?;
+                    out(node_name, "debug", json_str);
+                }
+
+                if json.get("status").is_some() {
+                    let data = json["data"].to_string();
+                    out(node_name, "error", &data);
+                    let _ = out_tx.send(format!("Error: {data}")).await;
+                    return Err(data.into());
                 }
 
                 let extracted = if is_gemini {
-                    extract_message_gemini(&json)
+                    extract_message_gemini(&json["data"])
                 } else {
-                    extract_message(&json)
+                    extract_message(&json["data"])
                 };
 
                 if let Some(assistant_message) = extracted {
-                    println!("\n\n");
-                    println!("> {}", assistant_message.content);
-
                     // read tool calls before the message is moved into history
                     pending_tool_calls = if is_gemini {
                         tool_calls_from_message(&assistant_message)
                     } else {
-                        extract_tool_calls(&json).await
+                        extract_tool_calls(&json["data"]).await
                     };
 
                     messages.push(assistant_message.clone());
-                    let _ = save_message(&assistant_message, node_name).await;
-                }
 
-                // run tools if the response has them
-                if let Some(tool_calls) = pending_tool_calls {
-                    // println!("tools: {:#?}", tool_calls);
-
-                    // make tool calls
-                    for call in &tool_calls {
-                        let json_str = serde_json::to_string_pretty(&call).map_err(|e| e.to_string())?;
-                        let _ = save_debug(&json_str, node_name).await;
-
-                        if debug {
-                            println!("[+] {} DEBUG tool call: {:#?}", Local::now().format("%Y-%m-%d %H:%M:%S"), call);
-                        }
-
-                        let tool = node_details.tools.as_ref().expect("REASON").get(&call.function.name)
-                            .ok_or_else(|| format!("[+] {} ERROR unknown tool: {}", Local::now().format("%Y-%m-%d %H:%M:%S"), call.function.name))?;
-
-                        let source = std::fs::read_to_string(&tool.path)
-                            .map_err(|e| format!("[+] {} ERROR could not read {}: {e}", Local::now().format("%Y-%m-%d %H:%M:%S"), tool.path))?;
-                        
-                        let result = execute_tool(&source, &call.function.name, &call.function.arguments).await;
-                        if debug {
-                            println!("[+] {} DEBUG tool result: {:#?}", Local::now().format("%Y-%m-%d %H:%M:%S"), result);
-                        }
-                        
-                        // Build the follow-up "tool" message to send back to the model
-                        let tool_result_msg = Message {
-                            role: String::from("tool"),
-                            content: serde_json::to_string(&result).unwrap(),
-                            tool_call_id: Some(call.id.clone()),
-                            name: None,
-                            tool_calls: None,
-                        };
-
-                        let json_str = serde_json::to_string_pretty(&tool_result_msg).map_err(|e| e.to_string())?;
-                        let _ = save_debug(&json_str, node_name).await;
-
-                        // append tool_result_msg to your `messages` array and send the next request
-                        let _ = save_message(&tool_result_msg, node_name).await;
-                        messages.push(tool_result_msg);
+                    // out(node_name, "Assistant", assistant_message.content.clone());
+                    // let _ = out_tx.send(format!("Assistant: {}", assistant_message.content)).await;
+                    
+                    if local {
+                        out(node_name, "Assistant", assistant_message.content.clone());
                     }
+                    let _ = out_tx.send(format!("Assistant: {}", assistant_message.content)).await;
 
-                    // tools ran -> send results back to the model, recurse
-                    return llm_call(run_model, envs, debug, node_name, node_details, messages).await;
+                    let _ = save_message(&assistant_message, node_name).await;
+
+                    // run tools if the response has them
+                    if let Some(tool_calls) = pending_tool_calls {
+                        // make tool calls
+                        for call in &tool_calls {
+                            let json_str = serde_json::to_string_pretty(&call).map_err(|e| e.to_string())?;
+                            let _ = save_debug(&json_str, node_name).await;
+
+                            if debug {
+                                out(node_name, "debug", format!("{} tool call: {:#?}", Local::now().format("%Y-%m-%d %H:%M:%S"), call));
+                            }
+
+                            let tool = node_details.tools.as_ref().expect("REASON").get(&call.function.name)
+                                .ok_or_else(|| format!("[+] {} ERROR unknown tool: {}", Local::now().format("%Y-%m-%d %H:%M:%S"), call.function.name))?;
+
+                            let source = std::fs::read_to_string(&tool.path)
+                                .map_err(|e| format!("[+] {} ERROR could not read {}: {e}", Local::now().format("%Y-%m-%d %H:%M:%S"), tool.path))?;
+                            
+                            let result = execute_tool(&source, &call.function.name, &call.function.arguments).await;
+
+                            if debug {
+                                out(node_name, "debug", format!("{} tool result: {:#?}", Local::now().format("%Y-%m-%d %H:%M:%S"), result));
+                            }
+                            
+                            // Build the follow-up "tool" message to send back to the model
+                            let tool_result_msg = Message {
+                                role: String::from("tool"),
+                                content: serde_json::to_string(&result).unwrap(),
+                                tool_call_id: Some(call.id.clone()),
+                                name: None,
+                                tool_calls: None,
+                            };
+
+                            let json_str = serde_json::to_string_pretty(&tool_result_msg).map_err(|e| e.to_string())?;
+                            let _ = save_debug(&json_str, node_name).await;
+
+                            // append tool_result_msg to your `messages` array and send the next request
+                            let _ = save_message(&tool_result_msg, node_name).await;
+                            messages.push(tool_result_msg);
+                        }
+
+                        // tools ran -> send results back to the model, recurse
+                        return llm_call(run_model, envs, debug, node_name, node_details, messages, out_tx, local).await;
+                    }
+                    return Ok(assistant_message.content);
                 }
-
-                Ok(())
+                Ok(String::new())
             }
             Err(e) => {
-                eprintln!("[+] Error: {}", e);
+                out(node_name, "Error", e.to_string());
+
                 let error = serde_json::json!({ "error": e.to_string() });
                 let json_str = serde_json::to_string_pretty(&error).map_err(|e| e.to_string())?;
                 let _ = save_debug(&json_str, node_name).await;
-                Ok(())
+
+                Err(json_str.into())
             }
         }
     })
@@ -415,7 +454,7 @@ pub fn tool_calls_from_message(m: &Message) -> Option<Vec<ToolCall>> {
 
 pub fn out(node: &str, kind: &str, text: impl Into<String>) {
     #[cfg(feature = "cli")]
-    println!("[{node}] {kind}: {}", text.into());
+    println!("[{}] {}: \n{}", node.bold().red(), kind.bold().red(), text.into());
 
     #[cfg(not(feature = "cli"))]
     emit(node, kind, text);
@@ -479,12 +518,11 @@ pub(crate) fn normalize_body(body: &mut HashMap<String, Value>) {
         .collect();
 }
 
-
-pub fn load_remote(node: &Node, providers_path: &str) -> Result<Option<(EndpointDetails, Option<EndpointDetails>)>, String> {
+pub fn load_remote(node: &Node) -> Result<Option<(EndpointDetails, Option<EndpointDetails>)>, String> {
     if node.model_provider == "local" {
         return Ok(None);
     }
-    let model_providers = load_model_providers(providers_path.to_string())
+    let model_providers = load_model_providers()
         .map_err(|e| e.to_string())?;
     let details = get_model_provider_details(model_providers, node.model_provider.as_str())
         .map_err(|e| e.to_string())?;

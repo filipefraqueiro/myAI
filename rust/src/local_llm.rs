@@ -15,6 +15,7 @@ use std::{
     io::Write,
     collections::HashMap,
 };
+use tokio::sync::mpsc;
 use tokio::{fs, io::AsyncWriteExt};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use serde_json::Value;
@@ -27,6 +28,7 @@ use crate::structs::{
 use crate::utils::{
     save_message,
     save_debug,
+    out,
 };
 
 static LOGS: Once = Once::new();
@@ -41,11 +43,7 @@ pub struct LlmState {
 /// Download a .gguf file into `dir`. Returns the final path.
 /// Skips the download if the file already exists. Writes to `<name>.part`
 /// first so an interrupted download never looks like a valid model.
-pub async fn download_model(
-    url: &str,
-    dir: &Path,
-    on_progress: impl Fn(u64, Option<u64>),
-) -> Result<PathBuf> {
+pub async fn download_model(url: &str, dir: &Path, on_progress: impl Fn(u64, Option<u64>),) -> Result<PathBuf> {
     let name = url
         .split('?')
         .next()
@@ -212,12 +210,13 @@ fn parse_tool_call(out: &str) -> Option<(String, Value)> {
 
 pub async fn local_llm_call<'a>(
     llm: LlmState,
-    envs: Arc<HashMap<String, String>>, // unused for now
+    _envs: Arc<HashMap<String, String>>, // unused for now
     debug: bool,
     node_name: &'a str,
     node_details: &'a Node,
     messages: &'a mut Vec<Message>,
-) -> Result<LlmOutcome> {
+    out_tx: &'a mpsc::Sender<String>,
+) -> Result<String> {
     // clone out; never hold the guard across .await
     let engine = llm.engine.read().unwrap().clone()   
         .ok_or_else(|| anyhow!("[+] local LLM not started"))?;
@@ -273,12 +272,12 @@ pub async fn local_llm_call<'a>(
     .await;
 
     llm.busy.store(false, Ordering::SeqCst);   // always reset, success or failure
-    let out = res??;                            // JoinError, then generation error
+    let output = res??;                            // JoinError, then generation error
     if debug { println!(); }
 
     let message = Message {
         role: String::from("assistant"),
-        content: out.clone(),
+        content: output.clone(),
         tool_call_id: None,
         name: None,
         tool_calls: None,
@@ -287,21 +286,21 @@ pub async fn local_llm_call<'a>(
     let _ = save_message(&message.clone(), node_name).await?;
     let _ = save_debug(&serde_json::to_string_pretty(&message)?, node_name).await?;
 
-    println!("\n\n");
-    println!("> {}", message.content);
+    out(node_name, "Assistant", message.content.clone());
+    let _ = out_tx.send(format!("Assistant: {}", message.content)).await;
     messages.push(message);
 
-    if let Some((name, args)) = parse_tool_call(&out) {
-        if tool_names(&tools).contains(&name) {   // only names from this node's own tool list
-            return Ok(LlmOutcome::ToolCall {
-                id: format!("call_{}", messages.len()),
-                name,
-                arguments: args.to_string(),
-            });
-        }
-    }
+    // if let Some((name, args)) = parse_tool_call(&output) {
+    //     if tool_names(&tools).contains(&name) {   // only names from this node's own tool list
+    //         return Ok(LlmOutcome::ToolCall {
+    //             id: format!("call_{}", messages.len()),
+    //             name,
+    //             arguments: args.to_string(),
+    //         });
+    //     }
+    // }
 
-    Ok(LlmOutcome::Text(out))
+    Ok(output)
 }
 
 // #[tokio::main]

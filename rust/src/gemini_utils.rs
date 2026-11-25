@@ -1,6 +1,12 @@
 use std::collections::HashMap;
-use serde_json::{json, Map, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
+use serde_json::{
+    json,
+    Value
+};
+use std::time::{
+    SystemTime,
+    UNIX_EPOCH
+};
 
 use crate::structs::{
     Node,

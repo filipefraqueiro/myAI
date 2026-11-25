@@ -7,7 +7,13 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::LazyLock,
+    sync::Arc,
 };
+use tokio::sync::{
+    Mutex,
+    mpsc,
+};
+
 #[cfg(feature = "cli")]
 use clap::Parser;
 
@@ -26,12 +32,9 @@ pub struct Cli {
     // Path to the .env file
     #[arg(long, default_value = ".env")]
     pub env_file: PathBuf,
-    // Path to the endpoints JSON file
-    #[arg(short, long, default_value = "nodes.json")]
-    pub nodes_file: PathBuf,
-    // Endpoint name to call
-    #[arg(short, long, default_value = "model_providers.json")]
-    pub model_providers_file: PathBuf,
+    // Path to the project folder containing env and json files
+    #[arg(short, long, default_value = ".")]
+    pub app_path: PathBuf,
 }
 
 #[cfg(feature = "cli")]
@@ -59,11 +62,6 @@ pub struct Node {
     pub human_in_the_loop: Option<bool>,
     pub schedules: Option<Vec<Schedule>>,
 }
-
-// #[derive(Clone, Serialize, Deserialize, Debug)]
-// pub struct NodePrompt {
-//     pub path: String,
-// }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Schedule {
@@ -108,10 +106,10 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-#[derive(Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub enum NodeMessage {
-    // Focus,
-    // Unfocus,
+    Focus,
+    Unfocus,
     Shutdown,
     ViewNode,
     ViewNodeProvider,
@@ -120,7 +118,8 @@ pub enum NodeMessage {
     DebugOff,
     ClearMessages,
     Reload,
-    Input(String),
+    Input(String),          // from CLI (local)
+    RemoteInput(String),    // from the socket
 }
 
 // #[derive(Debug, Deserialize)]
@@ -134,3 +133,26 @@ pub enum NodeMessage {
 // struct usage_stats {
 
 // }
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct NodesServer {
+    pub host: String,
+    pub port: u16,
+}
+
+// #[derive(Serialize, Deserialize, Debug)]
+// pub struct RemoteNodeMessage {
+//     pub node: String,
+//     pub message: NodeMessage,
+// }
+
+pub struct NodeEntry {
+    pub tx: mpsc::Sender<NodeMessage>,                    // socket -> node
+    pub out_rx: Arc<Mutex<mpsc::Receiver<String>>>,       // node -> socket
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct NodeRemote {
+    pub host: String,
+    pub port: i64,
+}

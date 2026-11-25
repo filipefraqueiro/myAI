@@ -26,15 +26,23 @@ use crate::local_llm::{
 };
 
 // Central Stdin Router reading line by line
-pub async fn run_stdin_router(nodes: Vec<String>, mut senders: HashMap<String, mpsc::Sender<NodeMessage>>, envs: Arc<HashMap<String, String>>, mut llm: LlmState) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run_stdin_router(senders: HashMap<String, mpsc::Sender<NodeMessage>>, envs: Arc<HashMap<String, String>>, mut llm: LlmState) -> Result<(), Box<dyn std::error::Error>> {
     println!("[+] PID is {}", process::id());
 
     // Default current node to the first node
-    let mut current_node = nodes[0].clone();
+    let mut nodes: Vec<_> = senders.keys().collect();
+    nodes.sort();
+
+    let mut current_node = nodes
+        .first()
+        .expect("No nodes available")
+        .to_string();
 
     println!("[+] Use `/help` to see the available commands.");
     println!("[+] Available nodes: {:?}", nodes);
     println!("[+] Current node: {:?}\n", current_node);
+
+    let cli_senders = senders.clone();
 
     let mut rl_rx = spawn_rustyline_bridge();
 
@@ -73,7 +81,7 @@ pub async fn run_stdin_router(nodes: Vec<String>, mut senders: HashMap<String, m
             "/switch" => {
                 if parts.len() == 2 {
                     let target_node = parts[1].to_string();
-                    if senders.contains_key(&target_node) {
+                    if cli_senders.contains_key(&target_node) {
                         current_node = target_node;
                     } else {
                         println!("Unknown node '{}'. Available: {:?}", target_node, nodes);
@@ -85,7 +93,7 @@ pub async fn run_stdin_router(nodes: Vec<String>, mut senders: HashMap<String, m
             "/list-nodes" => {
                 println!("\n[+] Registered Nodes:");
                 for node in &nodes {
-                    let active_marker = if node == &current_node { " (focused)" } else { "" };
+                    let active_marker = if *node == &current_node { " (focused)" } else { "" };
                     println!(" - {}{}", node, active_marker);
                 }
                 println!();
@@ -135,33 +143,33 @@ pub async fn run_stdin_router(nodes: Vec<String>, mut senders: HashMap<String, m
                 }
             }
             "/view-node" => {
-                senders[&current_node].send(NodeMessage::ViewNode).await.ok();
+                cli_senders[&current_node].send(NodeMessage::ViewNode).await.ok();
             }
             "/view-node-provider" => {
-                senders[&current_node].send(NodeMessage::ViewNodeProvider).await.ok();
+                cli_senders[&current_node].send(NodeMessage::ViewNodeProvider).await.ok();
             }
             "/list-provider-models" => {
-                senders[&current_node].send(NodeMessage::ListProviderModels).await.ok();
+                cli_senders[&current_node].send(NodeMessage::ListProviderModels).await.ok();
             }
             "/debug" => {
                 if let Some(&"on") = parts.get(1) {
-                    senders[&current_node].send(NodeMessage::DebugOn).await.ok();
+                    cli_senders[&current_node].send(NodeMessage::DebugOn).await.ok();
                 }
                 else {
-                    senders[&current_node].send(NodeMessage::DebugOff).await.ok();
+                    cli_senders[&current_node].send(NodeMessage::DebugOff).await.ok();
                 }
             }
             "/clear-msgs" => {
-                senders[&current_node].send(NodeMessage::ClearMessages).await.ok();
+                cli_senders[&current_node].send(NodeMessage::ClearMessages).await.ok();
             }
             "/reload" => {
-                senders[&current_node].send(NodeMessage::Reload).await.ok();
+                cli_senders[&current_node].send(NodeMessage::Reload).await.ok();
             }
             "/exit" => {
                 println!("\n[+] Shutting down all node tasks...");
 
                 // Broadcast Shutdown signal to all running nodes
-                for (name, tx) in senders.drain() {
+                for (name, tx) in cli_senders {
                     let _ = tx.send(NodeMessage::Shutdown).await;
                     println!("[+] Sent shutdown signal to node '{}'.", name);
                 }
@@ -173,7 +181,7 @@ pub async fn run_stdin_router(nodes: Vec<String>, mut senders: HashMap<String, m
             }
             _ => {
                 // Forward input to the active node task
-                senders[&current_node].send(NodeMessage::Input(trimmed.to_string())).await.ok();
+                cli_senders[&current_node].send(NodeMessage::Input(trimmed.to_string())).await.ok();
             }
         }
 
