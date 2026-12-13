@@ -127,7 +127,10 @@ pub async fn extract_tool_calls(json: &Value) -> Option<Vec<ToolCall>> {
 }
 
 pub async fn load_messages(node_name: &str) -> std::io::Result<Vec<Message>> {
-    let file_path: String = format!("{}/{node_name}/messages.json", *DATA_FOLDER);
+    let dir = node_dir(app_dir(), node_name)?;
+    tokio::fs::create_dir_all(&dir).await?;
+
+    let file_path = dir.join("messages.json");
 
     let file = match OpenOptions::new().read(true).open(&file_path).await {
         Ok(f) => f,
@@ -152,7 +155,7 @@ pub async fn load_messages(node_name: &str) -> std::io::Result<Vec<Message>> {
             Err(e) => {
                 eprintln!(
                     "[!] Skipping unparsable message at {}:{}: {e}",
-                    file_path, line_num
+                    file_path.display(), line_num
                 );
             }
         }
@@ -384,7 +387,16 @@ pub async fn save_message(new_message: &Message, node_name: &str) -> std::io::Re
         .open(dir.join("messages.json"))
         .await?;
 
-    let mut json_line = serde_json::to_string(new_message)?;
+    let mut message = serde_json::to_value(new_message)
+        .map_err(std::io::Error::other)?;
+
+    message["timestamp"] = serde_json::json!(
+        chrono::Utc::now().to_rfc3339()
+    );
+
+    let mut json_line = serde_json::to_string(&message)
+        .map_err(std::io::Error::other)?;
+
     json_line.push('\n');
 
     file.write_all(json_line.as_bytes()).await?;
@@ -398,7 +410,7 @@ pub fn llm_call<'a>(run_model: EndpointDetails, mut envs: Arc<HashMap<String, St
     Box::pin(async move {
         let mut run_model = run_model;
         let is_gemini = node_details.model_provider == "gemini";
-        // let mut pending_tool_calls: Option<Vec<ToolCall>> = None;
+        let mut pending_tool_calls: Option<Vec<ToolCall>> = None;
 
         // update the request body
         if let Ok(messages_value) = serde_json::to_value(&*messages) {
@@ -738,34 +750,7 @@ async fn try_native(_node_details: &Node, _name: &str, _args: &str) -> Option<Re
     None
 }
 
-/// Runs a tool call for a node.
-/// - Ok(json)  -> tool result, or a `{"error": ...}` payload for tool-level failures
-/// - Err(msg)  -> resolution failures (unknown tool, bad path, unreadable source)
-// async fn run_tool(node_details: &Node, name: &str, args: &str) -> Result<String, String> {
-//     let result: Result<String, String> =
-//         if let Some(r) = try_native(node_details, name, args).await {
-//             r
-//         } else {
-//             let tool = node_details.python_tools
-//                 .as_ref()
-//                 .and_then(|t| t.get(name))
-//                 .ok_or_else(|| format!("unknown tool: {name}"))?;
-//             let path = safe_join(app_dir(), &tool.path)?;
-//             let source = std::fs::read_to_string(&path)
-//                 .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-//             execute_tool(&source, name, args).await
-//         };
-
-//     // Tool-level errors are returned to the model as JSON, not propagated.
-//     Ok(result.unwrap_or_else(|e| serde_json::json!({ "error": e }).to_string()))
-// }
-
 async fn run_tool_new(node_details: &Node, name: &str, args: &str) -> Result<String, String> {
-    println!("run_tool_new");
-    // println!("{:#?}", node_details);
-    // println!("{:#?}", name);
-    // println!("{:#?}", args);
-
     let tool = node_details
         .parsed_tools
         .as_ref()
@@ -805,7 +790,6 @@ async fn run_tool_new(node_details: &Node, name: &str, args: &str) -> Result<Str
         serde_json::json!({ "error": e }).to_string()
     }))
 }
-
 
 fn is_usage_header(k: &str) -> bool {
     let k = k.to_ascii_lowercase();
@@ -962,22 +946,3 @@ pub async fn execute_mcp_tool(node_details: &Node, name: &str, args: &str) -> an
 
     Ok("".to_string())
 }
-
-// pub async fn save_message(new_message: &Message, node_name: &str) -> std::io::Result<()> {
-//     tokio::fs::create_dir_all(node_name).await?;
-//     let date = Local::now().format("%Y-%m-%d");
-//     let file_path = format!("{node_name}/messages-{date}.json");
-
-//     let mut file = OpenOptions::new()
-//         .create(true)
-//         .append(true)
-//         .open(&file_path)
-//         .await?;
-
-//     let mut json_line = serde_json::to_string(new_message)?;
-//     json_line.push('\n');
-
-//     file.write_all(json_line.as_bytes()).await?;
-
-//     Ok(())
-// }
