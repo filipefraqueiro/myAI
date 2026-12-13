@@ -24,9 +24,13 @@ use crate::local_llm::{
     Engine,
     LlmState,
 };
+use crate::utils::{
+    split_img_input,
+    build_attachments,
+};
 
 // Central Stdin Router reading line by line
-pub async fn run_stdin_router(senders: HashMap<String, mpsc::Sender<NodeMessage>>, envs: Arc<HashMap<String, String>>, mut llm: LlmState) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run_stdin_router(senders: HashMap<String, mpsc::Sender<NodeMessage>>, envs: Arc<HashMap<String, String>>, mut llm: LlmState) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("[+] PID is {}", process::id());
 
     // Default current node to the first node
@@ -75,6 +79,7 @@ pub async fn run_stdin_router(senders: HashMap<String, mpsc::Sender<NodeMessage>
                 println!("  /debug <on,off>         - Turns the debug on/off");
                 println!("  /clear-msgs             - Clear the messages history (only for this session)");
                 println!("  /reload                 - Reload node details");
+                println!("  /usage                  - Show Usage");
                 println!("  /exit                   - Exit");
                 println!();
             }
@@ -165,6 +170,9 @@ pub async fn run_stdin_router(senders: HashMap<String, mpsc::Sender<NodeMessage>
             "/reload" => {
                 cli_senders[&current_node].send(NodeMessage::Reload).await.ok();
             }
+            "/usage" => {
+                cli_senders[&current_node].send(NodeMessage::ShowUsage).await.ok();
+            }
             "/exit" => {
                 println!("\n[+] Shutting down all node tasks...");
 
@@ -180,8 +188,19 @@ pub async fn run_stdin_router(senders: HashMap<String, mpsc::Sender<NodeMessage>
                 break; // Exit router loop
             }
             _ => {
+                let (paths, rest) = split_img_input(trimmed);
+
+                let attachments = match build_attachments(&paths) {
+                    Ok(a) if a.is_empty() => None,
+                    Ok(a) => Some(a),
+                    Err(e) => { eprintln!("attachment error: {e}"); continue; }
+                };
+
                 // Forward input to the active node task
-                cli_senders[&current_node].send(NodeMessage::Input(trimmed.to_string())).await.ok();
+                cli_senders[&current_node]
+                    .send(NodeMessage::Input(rest, attachments))
+                    .await
+                    .ok();
             }
         }
 
@@ -193,7 +212,7 @@ pub async fn run_stdin_router(senders: HashMap<String, mpsc::Sender<NodeMessage>
 }
 
 fn spawn_rustyline_bridge() -> mpsc::Receiver<String> {
-    let (tx, rx) = mpsc::channel::<String>(32);
+    let (tx, rx) = mpsc::channel::<String>(1024);
 
     std::thread::spawn(move || {
         let mut rl = match DefaultEditor::new() {

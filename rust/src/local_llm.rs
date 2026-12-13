@@ -219,11 +219,11 @@ pub async fn local_llm_call<'a>(
 ) -> Result<String> {
     // clone out; never hold the guard across .await
     let engine = llm.engine.read().unwrap().clone()   
-        .ok_or_else(|| anyhow!("[+] local LLM not started"))?;
+        .ok_or_else(|| anyhow!(format!("[+] local LLM not started. Use: /start-local-llm {0}", node_details.model)))?;
 
     // tools: each parsed_tools entry is one OpenAI-format JSON string
     let tools: Vec<Value> = node_details.parsed_tools.iter().flatten()
-        .filter_map(|s| serde_json::from_str(s).ok())
+        .filter_map(|s| serde_json::from_str(&s.body).ok())
         .collect();
 
     // Message -> (role, content); "tool" results become user messages
@@ -232,7 +232,7 @@ pub async fn local_llm_call<'a>(
             "user".to_string(),
             format!("Tool result (call {}): {}", m.tool_call_id.as_deref().unwrap_or("?"), m.content),
         ),
-        r => (r.to_string(), m.content.clone()),
+        r => (r.to_string(), m.content.to_string().clone()),
     }).collect();
 
     if !tools.is_empty() {
@@ -249,6 +249,8 @@ pub async fn local_llm_call<'a>(
             chat.insert(0, ("system".into(), sys));
         }
     }
+
+    println!("{:#?}", chat);
 
     if llm.busy.swap(true, Ordering::SeqCst) {
         bail!("[+] local LLM is busy");
@@ -277,7 +279,7 @@ pub async fn local_llm_call<'a>(
 
     let message = Message {
         role: String::from("assistant"),
-        content: output.clone(),
+        content: serde_json::Value::String(output.clone()),
         tool_call_id: None,
         name: None,
         tool_calls: None,
@@ -286,7 +288,7 @@ pub async fn local_llm_call<'a>(
     let _ = save_message(&message.clone(), node_name).await?;
     let _ = save_debug(&serde_json::to_string_pretty(&message)?, node_name).await?;
 
-    out(node_name, "Assistant", message.content.clone());
+    out(node_name, "Assistant", message.content.to_string());
     let _ = out_tx.send(format!("Assistant: {}", message.content)).await;
     messages.push(message);
 
@@ -302,37 +304,3 @@ pub async fn local_llm_call<'a>(
 
     Ok(output)
 }
-
-// #[tokio::main]
-// async fn main() -> Result<()> {
-//     // Usage: local-llm [model_url] [prompt]
-//     let mut args = std::env::args().skip(1);
-//     let url = args.next();
-//     let prompt = args
-//         .next()
-//         .unwrap_or_else(|| "Explain what a KV cache is in two sentences.".into());
-
-//     // On mobile, pass the app's private data dir instead.
-//     let models_dir = PathBuf::from("models");
-
-//     let path = download_model(&url, &models_dir, |done, total| match total {
-//         Some(t) => eprint!("\rdownloading: {:.1}%", done as f64 / t as f64 * 100.0),
-//         None => eprint!("\rdownloading: {} MB", done / 1_000_000),
-//     })
-//     .await?;
-//     eprintln!("\nmodel: {}", path.display());
-
-//     // Inference is blocking and CPU/GPU heavy: keep it off the async runtime.
-//     tokio::task::spawn_blocking(move || -> Result<()> {
-//         let engine = Engine::load(&path)?;
-//         engine.generate(&prompt, 256, &AtomicBool::new(false), |piece| {
-//             print!("{piece}");
-//             let _ = std::io::stdout().flush();
-//         })?;
-//         println!();
-//         Ok(())
-//     })
-//     .await??;
-
-//     Ok(())
-// }

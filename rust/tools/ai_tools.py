@@ -9,13 +9,6 @@ from bs4 import BeautifulSoup
 import subprocess
 import shlex
 from dotenv import load_dotenv
-
-from tools.yahoo_finances import get_info
-from tools.check_headers import check_secure_headers
-from tools.api_make_requests import make_request
-from tools.telegram_bot import getMe, sendMessage, getUpdates
-from tools.api_weather import current, forecast
-
 #
 #
 #
@@ -301,4 +294,4 @@ def run_shell_command(cmd:str, timeout:int=10, verbose:bool=False):
 #
 #
 if __name__ == "__main__":
-    pass
+    copy_to_clipboard("test")

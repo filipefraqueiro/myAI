@@ -3,7 +3,6 @@ use std::{
     sync::Arc,
     path::{
         Path,
-        PathBuf,
     },
 };
 use tokio::{
@@ -11,6 +10,7 @@ use tokio::{
     sync::Mutex
 };
 use clap::Parser;
+use rusqlite::Connection;
 
 // mine local
 mod python_parser;
@@ -24,6 +24,9 @@ mod cmd_line;
 mod secure;
 mod local_llm;
 mod network;
+mod db;
+mod vault;
+mod mcp_stuff;
 
 use utils::{
     APP_DIR,
@@ -39,13 +42,16 @@ use structs::{
 use brain::run_node_loop;
 use cmd_line::run_stdin_router;
 use local_llm::LlmState;
-use crate::network::{
+use network::{
     start_server,
     start_node_clients,
 };
+use db::init_tables as db_init_tables;
+use vault::init_tables as vault_init_tables;
+
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // get cmd line options
     let cli = Arc::new(Cli::parse());
 
@@ -54,9 +60,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[+] Warning: failed to load env file: {e}");
         HashMap::new()
     }));
+
+    // create the dir if it does not exist
+    std::fs::create_dir_all(&cli.app_path)?;
     
     let _ = APP_DIR.set(cli.app_path.clone());
-    
+
+    // start database
+    let conn_app = Connection::open(cli.app_path.join("app.db"))?;
+    db_init_tables(&conn_app)?;
+    let conn_secrets = Connection::open(cli.app_path.join("secrets.db"))?;
+    vault_init_tables(&conn_secrets)?;
+
     let llm = LlmState::default();
     let mut node_senders = HashMap::new();
     let mut server_node_entries = HashMap::new();
@@ -80,16 +95,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Spawn an async task on the Tokio runtime for each node
         tokio::spawn(async move {
-            if let Err(e) = run_node_loop(&node_name, envs.clone(), rx, out_tx, llm).await {
-                eprintln!("[+] Error in node {}: {:?}", node_name, e);
-            }
+            let name = node_name.clone();
+
+            let handle = tokio::spawn(async move {
+                run_node_loop(&node_name, envs, rx, out_tx, llm).await
+            });
+            
+            let msg = match handle.await {
+                Ok(Ok(())) => format!("node {name} loop exited"),
+                Ok(Err(e)) => format!("node {name} failed: {e:?}"),
+                Err(e) => format!("node {name} panicked: {e}"),
+            };
+            out("error", "rust", msg);
         });
     }
 
     // start server if config is present
     out("server", "debug", format!("Starting server (?)"));
     let server_task = tokio::spawn(async move {
-        if let Err(e) = start_server(server_node_entries).await {
+        if let Err(e) = start_server(server_node_entries, conn_app).await {
             out("server", "debug", format!("server stopped: {e:#}"));
         }
     });

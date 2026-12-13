@@ -47,7 +47,7 @@ pub async fn focus_node(node: String) -> Result<(), String> {
 }
 
 pub async fn send_to_node(node: String, input: String) -> Result<(), String> {
-    send(&node, NodeMessage::Input(input)).await
+    send(&node, NodeMessage::Input(input, None)).await
 }
 
 // ---------- events to Dart ----------
@@ -84,5 +84,3 @@ pub fn emit(node: &str, kind: &str, text: impl Into<String>) {
         }
     }
 }
-
-

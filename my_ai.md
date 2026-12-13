@@ -1,15 +1,9 @@
 # My AI
 
-Files:
+# Rust
 
-- ai_base.py: this file has the running structure
-- ai_utils.py: this contains some function that serve as support for the ai operations
-- ai_model_providers.py: this file is where the model providers are defined
-- ai_tools.py:: this file contains different tools (python functions) that the models can run
-- ai_prompts.py: this file is where different prompts for the nodes can be defined
-- ai_nodes.py: this file is where the nodes are defined
-- ai_rag.py: this file takes care of the RAG process
-- .env: this file is where you should save all the environment variables
+cargo build --release --features cli
+
 
 Current model providers supported (Note that for some of the model you must have API keys to run them):
 
@@ -119,6 +113,20 @@ Example:
 },
 ```
 
-# Run it
+# Python
+
+Files:
+
+- ai_base.py: this file has the running structure
+- ai_utils.py: this contains some function that serve as support for the ai operations
+- ai_model_providers.py: this file is where the model providers are defined
+- ai_tools.py:: this file contains different tools (python functions) that the models can run
+- ai_prompts.py: this file is where different prompts for the nodes can be defined
+- ai_nodes.py: this file is where the nodes are defined
+- ai_rag.py: this file takes care of the RAG process
+- .env: this file is where you should save all the environment variables
+
+## Run it
 
 python3 manage.py ai_base.py
+

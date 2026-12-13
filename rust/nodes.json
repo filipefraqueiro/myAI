@@ -2,7 +2,16 @@
     "node1": {
         "model_provider": "groq",
         "model": "qwen/qwen3.8-27b",
-        "prompts": [],
+        "prompts": [
+            {
+                "type": "string",
+                "content": "My name is Filipe and you are my assistant"
+            },
+            {
+                "type": "file",
+                "content": "prompts/prompt1.md"
+            }
+        ],
         "tools": {
             "weather": {
                 "path": "tools/test.py",
@@ -27,8 +36,13 @@
             "make_web_request": {
                 "path": "tools/device.py",
                 "constant_parameters": {}
+            },
+            "copy_to_clipboard": {
+                "path": "tools/ai_tools.py",
+                "constant_parameters": {}
             }
         },
+        "native_tools": [],
         "output_format": "",
         "available_next_nodes": "",
         "are_next_nodes_conditional": true,
@@ -40,36 +54,17 @@
         "schedules": [
             {
                 "prompt": "count up to 11",
-                "interval": "1 * * * * *"
+                "interval": "1 10 * * * *"
             }
-        ]
-    },
-    "node2": {
-        "model_provider": "mistral",
-        "model": "ministral-14b-latest",
-        "prompts": [],
-        "tools": {
-            "weather": {
-                "path": "tools/test.py",
-                "constant_parameters": {}
-            },
-            "os_execute": {
-                "path": "tools/test.py",
-                "constant_parameters": {}
-            }
-        },
-        "output_format": "",
-        "available_next_nodes": "",
-        "are_next_nodes_conditional": true,
-        "next_nodes_condition": "",
-        "next_nodes_parallel": false,
-        "store": true,
-        "use_store": true,
-        "human_in_the_loop": true,
-        "schedules": [
+        ],
+        "mcps": [
             {
-                "prompt": "",
-                "interval": "1 * * * * *"
+                "name": "stayker",
+                "url": "https://mcp.stayker.com/mcp"
+            },
+            {
+                "name": "deepwiki",
+                "url": "https://mcp.deepwiki.com/mcp"
             }
         ]
     },
@@ -107,7 +102,7 @@
     },
     "node4": {
         "model_provider": "local",
-        "model": "ggml-model-q4_0.gguf",
+        "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
         "prompts": [],
         "tools": {},
         "output_format": "",

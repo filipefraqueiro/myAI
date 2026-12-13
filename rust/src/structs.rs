@@ -6,14 +6,15 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::LazyLock,
-    sync::Arc,
+    sync::{
+        LazyLock,
+        Arc,
+    },
 };
 use tokio::sync::{
     Mutex,
     mpsc,
 };
-
 #[cfg(feature = "cli")]
 use clap::Parser;
 
@@ -37,11 +38,56 @@ pub struct Cli {
     pub app_path: PathBuf,
 }
 
-#[cfg(feature = "cli")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodePrompt {
+    #[serde(rename = "type")]
     pub prompt_type: String,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mcp {
+    pub name: String,
+    pub url: String,
+    pub auth_key: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Schedule {
+    pub prompt: String,
+    pub interval: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolType {
+    Native,
+    Python,
+    Mcp,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct ParsedTool {
+    pub name: String,
+    pub tool_type: ToolType,
+    pub body: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct PythonTool {
+    pub path: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+pub struct Message {
+    pub role: String,
+    pub content: Value,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub tool_calls: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,9 +95,12 @@ pub struct Node {
     pub model_provider: String,
     pub model: String,
     pub prompts: Option<Vec<NodePrompt>>,
-    pub tools: Option<HashMap<String, NodeTool>>,
-    // pub parsed_tools: Option<Vec<Value>>,
-    pub parsed_tools: Option<Vec<String>>,
+    pub parsed_prompts: Option<Vec<Message>>,
+    #[serde(rename = "tools")]
+    pub python_tools: Option<HashMap<String, PythonTool>>,
+    pub native_tools: Option<Vec<String>>,
+    pub mcp_tools: Option<Vec<String>>,
+    pub parsed_tools: Option<Vec<ParsedTool>>,
     // output_format: String,
     // available_next_nodes: String,
     pub are_next_nodes_conditional: Option<bool>,
@@ -61,29 +110,8 @@ pub struct Node {
     pub use_store: Option<bool>,
     pub human_in_the_loop: Option<bool>,
     pub schedules: Option<Vec<Schedule>>,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct Schedule {
-    pub prompt: String,
-    pub interval: String,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct NodeTool {
-    pub path: String,
-}
-
-#[derive(Clone, Default, Serialize, Deserialize, Debug)]
-pub struct Message {
-    pub role: String,
-    pub content: String,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub tool_call_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub tool_calls: Option<Value>,
+    #[serde(default)]
+    pub mcps: Option<Vec<Mcp>>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -118,21 +146,10 @@ pub enum NodeMessage {
     DebugOff,
     ClearMessages,
     Reload,
-    Input(String),          // from CLI (local)
-    RemoteInput(String),    // from the socket
+    ShowUsage,
+    Input(String, Option<Vec<ChatAttachment>>),          // from CLI (local)
+    RemoteInput(String, Option<Vec<ChatAttachment>>),    // from the socket
 }
-
-// #[derive(Debug, Deserialize)]
-// struct AssistantMessage {
-//     role: String,
-//     #[serde(default)]
-//     tool_calls: Vec<ToolCall>,
-// }
-
-// #[derive(Debug, Serialize, Deserialize)]
-// struct usage_stats {
-
-// }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct NodesServer {
@@ -140,19 +157,27 @@ pub struct NodesServer {
     pub port: u16,
 }
 
-// #[derive(Serialize, Deserialize, Debug)]
-// pub struct RemoteNodeMessage {
-//     pub node: String,
-//     pub message: NodeMessage,
-// }
-
 pub struct NodeEntry {
-    pub tx: mpsc::Sender<NodeMessage>,                    // socket -> node
-    pub out_rx: Arc<Mutex<mpsc::Receiver<String>>>,       // node -> socket
+    // socket -> node
+    pub tx: mpsc::Sender<NodeMessage>,
+    // node -> socket
+    pub out_rx: Arc<Mutex<mpsc::Receiver<String>>>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct NodeRemote {
     pub host: String,
     pub port: i64,
+    pub api_key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ChatAttachment {
+    pub name: String,
+    pub mime_type: String,
+    pub is_image: bool,
+    /// Populated with Base64 string when `is_image == true`
+    pub base64_data: Option<String>,
+    /// Populated with local file path when `is_image == false`
+    pub file_path: Option<String>,
 }

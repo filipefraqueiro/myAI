@@ -64,7 +64,7 @@ impl McpClient {
         );
 
         let response = make_request(initialize_endpoint.clone(), Some(5), &kargs, Some(false), Some(true)).await?;
-        println!("{:#?}", response);
+        // println!("{:#?}", response);
 
         // Read mcp session id fro headers
         if let Some(s) = response["headers"]["mcp-session-id"].as_str() {
@@ -72,7 +72,7 @@ impl McpClient {
         }
 
         let sse_response = sse_to_json(response["data"].clone());
-        println!("{:#?}", sse_response);
+        // println!("{:#?}", sse_response);
 
 
         // Read negotiated protocol version
@@ -98,10 +98,10 @@ impl McpClient {
         body.remove("params");
 
         let response = make_request(initialize_endpoint, Some(5), &kargs, Some(false), Some(true)).await?;
-        println!("{:#?}", response);
+        // println!("{:#?}", response);
 
         let sse_response = sse_to_json(response["data"].clone());
-        println!("{:#?}", sse_response);
+        // println!("{:#?}", sse_response);
         
         // Ok(result)
         Ok(().into())
@@ -129,7 +129,7 @@ impl McpClient {
         // println!("{:#?}", response);
 
         let sse_response = sse_to_json(response["data"].clone());
-        println!("{:#?}", sse_response);
+        // println!("{:#?}", sse_response);
 
         Ok(sse_response["result"]["tools"]
             .as_array()

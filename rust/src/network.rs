@@ -1,5 +1,8 @@
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        Mutex,
+    },
     time::Duration,
     fs::{
         File,
@@ -11,7 +14,7 @@ use std::{
     collections::HashMap,
     pin::Pin,
 };
-use anyhow::{bail, Context};
+use anyhow::{anyhow, bail, Context};
 use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -26,6 +29,8 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_util::bytes::Bytes;
 use tokio_openssl::SslStream;
 use openssl::ssl::{Ssl, SslAcceptor, SslConnector, SslFiletype, SslMethod};
+use serde::{Deserialize, Serialize};
+use rusqlite::Connection;
 
 // mine
 use crate::structs::{
@@ -38,7 +43,11 @@ use crate::utils::{
     app_dir,
     out,
 };
+use crate::db;
 
+const AUTH_OK: u8 = 1;
+const AUTH_DENIED: u8 = 0;
+const MAX_API_KEY_LEN: usize = 256;
 const PROTOCOL_VERSION: u8 = 1;
 const MAX_FRAME: usize = 1 << 20; // 1 MiB
 // const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,6 +55,31 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 // const BACKOFF_MIN: Duration = Duration::from_millis(500);
 // const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 100;
+
+// #[derive(Serialize, Deserialize)]
+// pub struct Request<'a> {
+//     pub api_key: &'a str,
+//     pub text: &'a str,
+// }
+
+// client -> server
+#[derive(Serialize, Deserialize)]
+pub enum Frame<'a> {
+    Auth { api_key: &'a str }, // must be the first frame
+    Msg { text: &'a str },
+}
+
+// server -> client
+// #[derive(Serialize, Deserialize)]
+// pub enum Reply {
+//     AuthOk,
+//     AuthDenied,
+//     Text(String),
+// }
+
+pub fn encode<T: Serialize>(v: &T) -> anyhow::Result<bytes::Bytes> {
+    Ok(bytes::Bytes::from(postcard::to_stdvec(v)?))
+}
 
 // NodeMessage must derive serde::{Serialize, Deserialize}.
 // Wire format = variant order: only append new variants, never reorder.
@@ -68,15 +102,16 @@ impl NodeMessage {
     /// Only text variants can go over the wire.
     fn to_wire(&self) -> Option<&str> {
         match self {
-            NodeMessage::Input(t) | NodeMessage::RemoteInput(t) => Some(t),
+            NodeMessage::Input(t, _a) | NodeMessage::RemoteInput(t, _a) => Some(t),
             _ => None,
         }
     }
 }
 
 fn build_connector() -> anyhow::Result<SslConnector> {
+    let file_path = app_dir().join("cert.pem");
     let mut b = SslConnector::builder(SslMethod::tls())?;
-    b.set_ca_file("ca.pem").context("cert.pem")?; // CA (or the self-signed cert) that signed the server cert
+    b.set_ca_file(&file_path).with_context(|| format!("failed to load CA file {}", file_path.display()))?; // CA (or the self-signed cert) that signed the server cert
     // mTLS (only if the server requires client certs):
     // b.set_certificate_chain_file("client.pem")?;
     // b.set_private_key_file("client.key", SslFiletype::PEM)?;
@@ -93,15 +128,17 @@ pub async fn start_node_clients() -> anyhow::Result<HashMap<String, mpsc::Sender
     for (node_name, node_details) in remote_nodes {
         let (tx, mut rx) = mpsc::channel::<NodeMessage>(32);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-
+        
         let addr = format!("{}:{}", node_details.host, node_details.port);
-        let node_name_task = node_name.clone();
         let addr_task = addr.clone();
+        let api_key = node_details.api_key.clone();
+        let node_name_task = node_name.clone();
 
         // Spawn the actual connection handler
         tokio::spawn(async move {
             if let Err(e) = handle_client_conn(
                 &addr_task,
+                &api_key,
                 &node_name_task,
                 &mut rx,
                 &mut None,
@@ -146,7 +183,7 @@ pub async fn start_node_clients() -> anyhow::Result<HashMap<String, mpsc::Sender
     Ok(remote_node_senders)
 }
 
-async fn handle_client_conn(addr: &str, node_name: &str, rx: &mut mpsc::Receiver<NodeMessage>, pending: &mut Option<NodeMessage>, ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>) -> anyhow::Result<()> {
+async fn handle_client_conn(addr: &str, api_key: &str, node_name: &str, rx: &mut mpsc::Receiver<NodeMessage>, pending: &mut Option<NodeMessage>, ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>) -> anyhow::Result<()> {
     // host part of "host:port", needed for certificate hostname verification
     let host = addr
         .rsplit_once(':')
@@ -211,28 +248,31 @@ async fn handle_client_conn(addr: &str, node_name: &str, rx: &mut mpsc::Receiver
         *pending = None;
     }
 
+    // authentication
+    framed.send(Bytes::copy_from_slice(api_key.as_bytes())).await?;
+
+    let resp = framed.next().await.context("server closed during authentication")??;
+    if resp.first() != Some(&AUTH_OK) {
+        return Err(anyhow!("authentication rejected"));
+    }
+
+    // comunication loop
     loop {
         tokio::select! {
-            // server -> client: replies
             incoming = framed.next() => {
-                let Some(frame) = incoming else { return Ok(()) }; // server closed
+                let Some(frame) = incoming else { return Ok(()) };
                 let frame = frame?;
                 let reply: String = postcard::from_bytes(&frame[..])?;
                 out(node_name, "assistant", reply);
             }
-
-            // client -> server: NodeMessage sent as a postcard String
             outgoing = rx.recv() => {
-                let Some(m) = outgoing else { return Ok(()) }; // channel closed
+                let Some(m) = outgoing else { return Ok(()) };
                 *pending = Some(m);
-
                 match pending.as_ref().unwrap().to_wire() {
-                    Some(text) => {
-                        framed.send(Bytes::from(postcard::to_stdvec(text)?)).await?;
-                    }
-                    None => out(node_name, "assistant", format!("not sendable to a remote node: {pending:?}")),
+                    Some(text) => framed.send(Bytes::from(postcard::to_stdvec(&text)?)).await?,
+                    None => out(node_name, "assistant", "not sendable to a remote node".to_string()),
                 }
-                *pending = None; // cleared only after a successful send
+                *pending = None;
             }
         }
     }
@@ -255,16 +295,17 @@ fn build_acceptor() -> anyhow::Result<SslAcceptor> {
     Ok(acceptor.build())
 }
 
-pub async fn start_server(senders: HashMap<String, NodeEntry>) -> anyhow::Result<()> {
+pub async fn start_server(node_senders: HashMap<String, NodeEntry>, conn: Connection) -> anyhow::Result<()> {
     // TLS
     let acceptor = Arc::new(build_acceptor()?);
+    let db = Arc::new(Mutex::new(conn));
 
     let server_config: NodesServer = load_server_config()?;
     let addr = format!("{}:{}", server_config.host, server_config.port);
     let listener = TcpListener::bind(&addr).await?;
     out("server", "debug", format!("Server started at {addr}"));
 
-    let senders = Arc::new(senders);
+    let node_senders = Arc::new(node_senders);
     let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
 
     loop {
@@ -287,7 +328,8 @@ pub async fn start_server(senders: HashMap<String, NodeEntry>) -> anyhow::Result
 
         let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
-        let senders = senders.clone();
+        let node_senders = node_senders.clone();
+        let db = db.clone();
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -300,7 +342,7 @@ pub async fn start_server(senders: HashMap<String, NodeEntry>) -> anyhow::Result
                     .await
                     .context("tls handshake timeout")??;
 
-                handle_server_conn(tls, senders).await
+                handle_server_conn(tls, node_senders, db).await
             }
             .await;
 
@@ -311,13 +353,10 @@ pub async fn start_server(senders: HashMap<String, NodeEntry>) -> anyhow::Result
     }
 }
 
-async fn handle_server_conn<S>(sock: S, senders: Arc<HashMap<String, NodeEntry>>) -> anyhow::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+async fn handle_server_conn<S>(sock: S, node_senders: Arc<HashMap<String, NodeEntry>>, db: Arc<Mutex<Connection>>) -> anyhow::Result<()> where S: AsyncRead + AsyncWrite + Unpin {
     let mut framed = Framed::new(sock, codec());
 
-    // Handshake frame: [PROTOCOL_VERSION][utf8 node name]
+    // Frame 1: [PROTOCOL_VERSION][utf8 node name]
     let hello = timeout(TLS_HANDSHAKE_TIMEOUT, framed.next())
         .await
         .context("handshake timeout")?
@@ -332,14 +371,42 @@ where
         bail!("unsupported protocol version: {version}");
     }
 
-    let entry = senders
+    // Frame 2: utf8 API key, verified once for this connection
+    let auth = timeout(TLS_HANDSHAKE_TIMEOUT, framed.next())
+        .await
+        .context("authentication timeout")?
+        .context("closed before authentication")??;
+
+    if auth.is_empty() || auth.len() > MAX_API_KEY_LEN {
+        bail!("invalid API key frame");
+    }
+    let api_key = std::str::from_utf8(&auth).context("api key not utf-8")?.to_owned();
+    let agent = node_name.to_owned();
+
+    let authorized = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let conn = db.lock().map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+        let Some(user_id) = db::verify_api_key(&conn, &api_key).map_err(|e| anyhow::anyhow!("{e}"))?
+        else {
+            return Ok(false); // unknown key
+        };
+        db::has_access(&conn, user_id, &agent).map_err(|e| anyhow::anyhow!("{e}"))
+    })
+    .await??;
+
+    if !authorized {
+        framed.send(Bytes::from_static(&[AUTH_DENIED])).await?;
+        bail!("authentication failed for node {node_name}");
+    }
+    framed.send(Bytes::from_static(&[AUTH_OK])).await?;
+
+    let node_entry = node_senders
         .get(node_name)
         .with_context(|| format!("unknown node: {node_name}"))?;
 
-    let tx = entry.tx.clone();
+    let tx = node_entry.tx.clone();
 
     // One connection per node: the lock guard is held until this function returns
-    let mut out_rx = entry
+    let mut out_rx = node_entry
         .out_rx
         .clone()
         .try_lock_owned()
@@ -355,18 +422,17 @@ where
                 if msg.is_empty() {
                     continue;
                 }
-                if tx.send(NodeMessage::RemoteInput(msg)).await.is_err() {
+                if tx.send(NodeMessage::RemoteInput(msg, None)).await.is_err() {
                     break; // node loop ended
                 }
             }
-            reply = out_rx.recv() => {
-                let Some(reply) = reply else { break }; // node loop ended
-                framed.send(Bytes::from(postcard::to_stdvec(&reply)?)).await?;
+            outgoing = out_rx.recv() => {
+                let Some(outgoing) = outgoing else { break }; // node loop ended
+                framed.send(Bytes::from(postcard::to_stdvec(&outgoing)?)).await?;
             }
         }
     }
 
     out(node_name, "debug", "connection closed");
-
     Ok(())
 }

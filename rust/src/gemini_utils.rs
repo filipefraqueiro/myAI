@@ -149,7 +149,7 @@ pub fn apply_gemini_overrides(
         .as_ref()
         .map(|strs| {
                 strs.iter()
-                    .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter_map(|s| serde_json::from_str::<Value>(&s.body).ok())
                     .collect()
             })
             .unwrap_or_default();
@@ -263,7 +263,7 @@ pub fn extract_message_gemini(json: &Value) -> Option<Message> {
 
     Some(Message {
         role: "assistant".to_string(),
-        content: strip_thinking(&text),
+        content: serde_json::Value::String(strip_thinking(&text)),
         tool_call_id: None,
         name: None,
         tool_calls: if calls.is_empty() { None } else { Some(Value::Array(calls)) },
